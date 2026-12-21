@@ -9,9 +9,9 @@ DiLoCo enables distributed training with reduced communication by:
 Reference: https://arxiv.org/abs/2311.08105
 """
 import torch
-import time
 import torch.distributed as dist
 from typing import List, Optional
+from nanochat.isoloco import IsoLoCo
 
 
 class DiLoCoWrapper:
@@ -41,11 +41,15 @@ class DiLoCoWrapper:
         H: int = 500,
         nesterov: bool = True,
         pre_sync_callback: Optional[callable] = None,
+        aggregation: str = "mean",
+        orthogonalize_object: str = "gradient",
     ):
         self.inner_optimizers = inner_optimizers
         self.model = model
         self.H = H
         self.pre_sync_callback = pre_sync_callback
+        self.aggregation = aggregation
+        self.orthogonalize_object = orthogonalize_object
         
         # Collect all parameters from inner optimizers in order
         # This ensures outer optimizer has same parameter order as inner optimizers
@@ -57,12 +61,13 @@ class DiLoCoWrapper:
                         all_params.append(param)
         
         # Create outer optimizer with the same parameters in the same order
-        self.outer_optimizer = torch.optim.SGD(
-            all_params,
-            lr=outer_lr,
-            momentum=outer_momentum,
-            nesterov=nesterov,
-        )
+        outer_options = dict(lr=outer_lr, momentum=outer_momentum, nesterov=nesterov)
+        if aggregation == "isoloco":
+            self.outer_optimizer = IsoLoCo(all_params, **outer_options, orthogonalize_object=orthogonalize_object)
+        elif aggregation == "mean" and orthogonalize_object == "gradient":
+            self.outer_optimizer = torch.optim.SGD(all_params, **outer_options)
+        else:
+            raise ValueError(f"Invalid outer aggregation configuration: {aggregation}, {orthogonalize_object}")
         
         # Track inner steps and which updates have already been synchronized.
         self.inner_step_count = 0
@@ -139,7 +144,16 @@ class DiLoCoWrapper:
             # g = w_old - w_new
             param.grad = param_offloaded_on_device - param.data
             if dist.is_initialized():
-                dist.all_reduce(tensor=param.grad, op=dist.ReduceOp.AVG)
+                if self.aggregation == "isoloco":
+                    # Accumulate BF16 embedding deltas in FP32 before averaging.
+                    grad = param.grad
+                    reduced = grad.float() if grad.dtype in (torch.bfloat16, torch.float16) else grad
+                    dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+                    reduced.div_(dist.get_world_size())
+                    if reduced is not grad:
+                        grad.copy_(reduced)
+                else:
+                    dist.all_reduce(tensor=param.grad, op=dist.ReduceOp.AVG)
             # Restore weights to w_old before applying the outer step
             param.data.copy_(param_offloaded_on_device)
 
@@ -185,10 +199,17 @@ class DiLoCoWrapper:
             'inner_step_count': self.inner_step_count,
             'last_sync_step': self.last_sync_step,
             'H': self.H,
+            'aggregation': self.aggregation,
+            'orthogonalize_object': self.orthogonalize_object,
         }
     
     def load_state_dict(self, state_dict):
         """Load state dict from checkpoint."""
+        saved_aggregation = state_dict.get('aggregation', 'mean')
+        saved_object = state_dict.get('orthogonalize_object', 'gradient')
+        if (saved_aggregation, saved_object) != (self.aggregation, self.orthogonalize_object):
+            raise ValueError(f"Checkpoint uses {saved_aggregation}/{saved_object}, "
+                             f"but requested {self.aggregation}/{self.orthogonalize_object}")
         inner_step_count = state_dict['inner_step_count']
         H = state_dict.get('H', self.H)
         if 'last_sync_step' in state_dict:

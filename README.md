@@ -1,5 +1,25 @@
 # nanochat
 
+## 四卡 DiLoCo / IsoLoCo 实验
+
+在项目根目录、已配置好的 nanochat 训练环境中运行。启动器默认串行执行预训练和 SFT，遇到失败会停止队列。
+
+```bash
+python exp.py list                           # 查看实验名和当前机器已有的 base checkpoint 标签
+python exp.py isoloco --dry-run              # 预览完整命令
+python exp.py isoloco                        # 四卡 IsoLoCo 预训练 → 同步 SFT
+python exp.py ddp diloco isoloco             # 三组对照依次跑
+python exp.py h-sweep --devices 0,2,4,6      # 扫 H=50、100、200、500
+python exp.py sft BASE_TAG_1 BASE_TAG_2       # 只对已有底模做 SFT，替换为 list 中的标签
+python exp.py sft BASE_TAG_1 --step 5000 --suffix lr2
+```
+
+在 [runs/experiments.json](runs/experiments.json) 修改共用的 `base`、`sft` 参数。预设使用 D12、2048 上下文、524288 tokens 的全局 batch、21400 个预训练步，预训练和 SFT 的每卡 micro-batch 分别是 8 和 4。SFT 默认跑一轮；显式指定正数 `num-iterations` 时按 optimizer step 计数。启动器默认四卡，指定 `--devices` 或设置 `CUDA_VISIBLE_DEVICES` 时按所列卡数启动。
+
+每个实验填 `method`（`ddp`、`diloco`、`isoloco`），可以用自己的 `base` 或 `sft` 字段覆盖公共参数。参数名沿用训练脚本的长选项，去掉前面的 `--`。标量固定，数组展开成组合。例如把某个实验的 `base` 设为 `{"diloco-outer-lr": [0.3, 0.7]}` 即可扫两个外层学习率；SFT 参数数组会复用同一个底模。要测试指定的 LR／动量配对，可给每对各取一个实验名。可用 `--config PATH` 选其他配置，或用 `--base-only` 只做预训练。
+
+默认按实验名、深度、卡数和扫描参数生成 checkpoint 标签及 W&B run 名。使用相同配置做另一次独立实验时加 `--suffix v2`。已有 checkpoint 的 SFT 可用 `--step` 选择输入步数，省略时选最新；`--suffix` 只改变输出名。读写目录沿用 `NANOCHAT_BASE_DIR`。
+
 ![nanochat logo](dev/nanochat.png)
 ![scaling laws](dev/scaling_laws_jan26.png)
 

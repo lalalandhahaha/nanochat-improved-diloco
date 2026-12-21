@@ -1,0 +1,29 @@
+{
+  "base": {
+    "depth": 12,
+    "max-seq-len": 2048,
+    "device-batch-size": 8,
+    "total-batch-size": 524288,
+    "num-iterations": 21400
+  },
+  "sft": {
+    "device-batch-size": 4,
+    "load-optimizer": 0
+  },
+  "experiments": {
+    "ddp": {"method": "ddp"},
+    "diloco": {"method": "diloco"},
+    "isoloco": {"method": "isoloco"},
+    "llama-ddp": {"method": "ddp", "base": {"architecture": "llama", "depth": 9, "hidden-size": 1024, "intermediate-size": 2688, "device-batch-size": 4}},
+    "llama-diloco": {"method": "diloco", "base": {"architecture": "llama", "depth": 9, "hidden-size": 1024, "intermediate-size": 2688, "device-batch-size": 4}},
+    "llama-isoloco": {"method": "isoloco", "base": {"architecture": "llama", "depth": 9, "hidden-size": 1024, "intermediate-size": 2688, "device-batch-size": 4}},
+    "h-sweep": {
+      "method": "isoloco",
+      "base": {
+        "diloco-H": [50, 100, 200, 500],
+        "eval-every": 1000,
+        "core-metric-every": 1000
+      }
+    }
+  }
+}

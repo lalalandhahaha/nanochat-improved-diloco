@@ -18,6 +18,7 @@ import torch
 
 from nanochat.common import DummyWandb
 from nanochat.diloco import DiLoCoWrapper
+from scripts.train_options import validate_diloco_intervals
 
 
 def compile_nodes(nodes):
@@ -33,12 +34,6 @@ class TestBaseTrainEvaluation(unittest.TestCase):
     def setUpClass(cls):
         path = Path(__file__).resolve().parents[1] / 'scripts' / 'base_train.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
-        validation = next(node for node in tree.body if isinstance(node, ast.If) and any(
-            isinstance(child, ast.For) and isinstance(child.iter, ast.Tuple)
-            and [value.value for value in child.iter.elts] == ['eval_every', 'core_metric_every']
-            for child in ast.walk(node)
-        ))
-        cls.validation_code = compile_nodes([validation])
         loop = next(node for node in tree.body if isinstance(node, ast.While))
         cls.final_sync_code = compile_nodes([next(node for node in loop.body
             if isinstance(node, ast.If) and has_attribute(node, 'sync_if_pending'))])
@@ -58,7 +53,7 @@ class TestBaseTrainEvaluation(unittest.TestCase):
         scope = {'args': SimpleNamespace(use_diloco=use_diloco, diloco_H=100,
                                         eval_every=eval_every, core_metric_every=core_every),
                  'optimizer': SimpleNamespace(H=H), 'num_iterations': num_iterations}
-        exec(self.validation_code, scope)
+        validate_diloco_intervals(scope['args'], scope['optimizer'].H, num_iterations)
 
     def make_scope(self, step, final=False, master=True, use_diloco=True):
         model = torch.nn.Linear(1, 1, bias=False).double()

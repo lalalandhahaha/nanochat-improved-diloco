@@ -11,7 +11,6 @@ Computes various metrics including:
 
 import torch
 import numpy as np
-from scipy.sparse.linalg import svds
 
 
 def power_iteration(W, num_iter=100):
@@ -116,6 +115,7 @@ def compute_weight_metrics(weight_matrix, name="", use_full_svd=False, k=50):
 
     if not use_full_svd:
         # 截断SVD近似
+        from scipy.sparse.linalg import svds
         k_actual = min(k, min(W.shape) - 1)
         try:
             # 使用scipy的稀疏SVD
@@ -201,6 +201,8 @@ def analyze_model_weights(model, layer_indices=None):
 
             # MLP层
             if hasattr(layer, 'mlp'):
+                if hasattr(layer.mlp, 'gate'):
+                    weights_to_analyze[f'layer_{layer_idx}.mlp.gate.weight'] = layer.mlp.gate.weight
                 if hasattr(layer.mlp, 'c_fc') and hasattr(layer.mlp.c_fc, 'weight'):
                     weights_to_analyze[f'layer_{layer_idx}.mlp.c_fc.weight'] = layer.mlp.c_fc.weight
                 if hasattr(layer.mlp, 'c_proj') and hasattr(layer.mlp.c_proj, 'weight'):

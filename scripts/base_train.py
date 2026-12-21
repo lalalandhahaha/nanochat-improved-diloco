@@ -17,7 +17,7 @@ import gc
 import json
 import time
 import math
-import argparse
+from scripts.train_options import base_parser, validate_diloco_intervals
 from dataclasses import asdict
 from contextlib import contextmanager
 
@@ -42,61 +42,20 @@ print_banner()
 
 # -----------------------------------------------------------------------------
 # CLI arguments
-parser = argparse.ArgumentParser(description="Pretrain base model")
-# Logging
-parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
-# Runtime
-parser.add_argument("--device-type", type=str, default="cuda", help="cuda|cpu|mps (empty = autodetect)")
-# FP8 training
-parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
-parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
-# Model architecture
-parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
-parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
-parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
-parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
-parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
-# Training horizon (only one used, in order of precedence)
-parser.add_argument("--num-iterations", type=int, default=214000, help="explicit number of optimization steps (-1 = disable)")
-parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
-parser.add_argument("--target-param-data-ratio", type=float, default=20, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
-# Optimization
-parser.add_argument("--device-batch-size", type=int, default=16, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
-parser.add_argument("--total-batch-size", type=int, default=524288, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
-parser.add_argument("--embedding-lr", type=float, default=0.2, help="learning rate for embedding parameters (Adam)")
-parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
-parser.add_argument("--weight-decay", type=float, default=0.00, help="cautious weight decay for the Muon optimizer (for weights)")
-parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
-parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
-parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
-parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
-parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
-parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
-# Evaluation
-parser.add_argument("--eval-every", type=int, default=500, help="evaluate val bpb every N steps (must be a multiple of H with DiLoCo; -1 = disable)")
-parser.add_argument("--eval-svd", type=int, default=-1, help="analyze weight spectra every N steps (-1 = disable)")
-parser.add_argument("--eval-tokens", type=int, default=10*524288, help="number of tokens to evaluate val loss on")
-parser.add_argument("--core-metric-every", type=int, default=500, help="evaluate CORE metric every N steps (must be a multiple of H with DiLoCo; -1 = disable)")
-parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
-parser.add_argument("--sample-every", type=int, default=1000, help="sample from model every N steps (-1 = disable)")
-parser.add_argument("--save-every", type=int, default=5000, help="save checkpoints every N steps (-1 = only at end)")
-# Output
-parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
-# DiLoCo distributed training
-parser.add_argument("--use-diloco", type=int, default=1, help="0 no use DiLoCo, 1 use DiLoCo")
-parser.add_argument("--diloco-H", type=int, default=100, help="number of inner optimization steps before outer synchronization")
-# parser.add_argument("--diloco-inner-lr", type=float, default=0.75, help="inner optimizer learning rate (SGD with momentum)")
-parser.add_argument("--diloco-outer-lr", type=float, default=0.75, help="outer optimizer learning rate (SGD with momentum)")
-parser.add_argument("--diloco-outer-momentum", type=float, default=0.9, help="outer optimizer momentum coefficient")
-# parser.add_argument("--diloco-outer-wd", type=float, default=0.0, help="outer optimizer weight decay")
-# parser.add_argument("--diloco-inner-wd", type=float, default=0.0, help="inner optimizer weight decay")
-# parser.add_argument("--diloco-inner-nesterov", type=int, default=0, help="use Nesterov momentum for inner optimizer (0 = no, 1 = yes)")
-# parser.add_argument("--diloco-outer-nesterov", type=int, default=0, help="use Nesterov momentum for outer optimizer (0 = no, 1 = yes)") 
-# parser.add_argument("--diloco-outer-clip", type=float, default=1.0, help="gradient clipping for outer optimizer")
-
-# lambda_reg setting
-parser.add_argument("--lambda-reg", type=float, default=0.0, help="regularization coefficient for lm_head spectral concentration regularization")
+parser = base_parser()
 args = parser.parse_args()
+if args.window_pattern is None:
+    args.window_pattern = "L" if args.architecture == "llama" else "SSSL"
+if args.head_dim <= 0 or args.head_dim % 2 or args.depth <= 0:
+    parser.error("depth must be positive and head-dim must be positive and even")
+if args.hidden_size is not None and (args.hidden_size <= 0 or args.hidden_size % args.head_dim):
+    parser.error("hidden-size must be positive and divisible by head-dim")
+if args.intermediate_size is not None and (args.architecture != "llama" or args.intermediate_size <= 0):
+    parser.error("intermediate-size requires LLaMA and a positive value")
+if args.diloco_aggregation == "isoloco" and not args.use_diloco:
+    parser.error("--diloco-aggregation=isoloco requires --use-diloco=1")
+if args.isoloco_orthogonalize_object == "update" and args.diloco_aggregation != "isoloco":
+    parser.error("--isoloco-orthogonalize-object=update requires --diloco-aggregation=isoloco")
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -116,7 +75,8 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb(project="nanochat-improved-diloco", name=args.run, save_local=True) if use_dummy_wandb else wandb.init(project="nanochat-improved-diloco", name=args.run, config=user_config)
+local_run = f"{args.model_tag}-base" if args.model_tag else args.run
+wandb_run = DummyWandb(project="nanochat-improved-diloco", name=local_run, save_local=master_process) if use_dummy_wandb else wandb.init(project="nanochat-improved-diloco", name=args.run, config=user_config)
 
 # Flash Attention status
 # 代码不负责开启 FA3，只是读取 flash_attention.py 中的状态，然后告诉你实际使用的是 FA3 还是 PyTorch fallback
@@ -151,12 +111,16 @@ def build_model_meta(depth):
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
     base_dim = depth * args.aspect_ratio
-    model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
+    model_dim = args.hidden_size or ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
     num_heads = model_dim // args.head_dim
+    kv_heads = args.kv_heads if args.kv_heads is not None else num_heads
+    if kv_heads < 1 or num_heads % kv_heads:
+        parser.error("kv-heads must be positive and divide the number of attention heads")
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
-        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=args.window_pattern,
+        n_layer=depth, n_head=num_heads, n_kv_head=kv_heads, n_embd=model_dim,
+        window_pattern=args.window_pattern, architecture=args.architecture,
+        intermediate_size=args.intermediate_size,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -233,7 +197,8 @@ model.init_weights() # 3) All tensors get initialized
 
 # If we are resuming, overwrite the model parameters with those of the checkpoint
 base_dir = get_base_dir()
-output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
+default_tag = f"d{args.depth}" if args.architecture == "gpt" else f"llama-d{args.depth}"
+output_dirname = args.model_tag or default_tag
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
 if resuming:
@@ -242,6 +207,11 @@ if resuming:
         checkpoint_dir, args.resume_from_step, device,
         load_optimizer=True, rank=ddp_rank, world_size=ddp_world_size,
     )
+    saved_config = meta_data["model_config"]
+    if saved_config.get("architecture", "gpt") != args.architecture:
+        raise ValueError("Resume requires the same architecture as the saved model")
+    if args.architecture == "llama" and GPTConfig(**saved_config) != model_config:
+        raise ValueError("Resume requires the original LLaMA model configuration")
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 
@@ -352,9 +322,10 @@ def get_scaling_params(m):
 num_scaling_params = get_scaling_params(model)
 target_tokens = int(args.target_param_data_ratio * num_scaling_params) # optimal tokens for the model we are about to train
 
-# Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-d12_ref = build_model_meta(12) # creates the model on meta device
-D_REF = args.target_param_data_ratio * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
+# The d12 extrapolation was calibrated on depth-scaled GPT models only.
+# Use a neutral horizon ratio for LLaMA and explicit width/head overrides.
+use_d12 = args.architecture == "gpt" and args.hidden_size is None and args.kv_heads is None
+D_REF = args.target_param_data_ratio * get_scaling_params(build_model_meta(12)) if use_d12 else target_tokens
 B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
 # 2) Now that we have the token horizon, we can calculate the optimal batch size
@@ -490,6 +461,8 @@ optimizer = model.setup_optimizer(
     diloco_outer_lr=args.diloco_outer_lr,
     diloco_outer_momentum=args.diloco_outer_momentum,
     diloco_pre_sync_callback=diloco_pre_sync_callback if args.use_diloco else None,
+    diloco_aggregation=args.diloco_aggregation,
+    isoloco_orthogonalize_object=args.isoloco_orthogonalize_object,
 )
 # fp16's GradScaler calls unscale_/step on a torch.optim.Optimizer; the DiLoCo wrapper isn't one.
 if args.use_diloco:
@@ -499,30 +472,11 @@ if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
 
-# Check the restored H, which can differ from the command-line value.
-# Evaluation must not introduce extra outer updates or mix worker-local models.
-if args.use_diloco:
-    for name in ("eval_every", "core_metric_every"):
-        interval = getattr(args, name)
-        if interval > 0 and interval % optimizer.H != 0:
-            raise ValueError(
-                f"--{name.replace('_', '-')}={interval} must be a multiple of "
-                f"the active DiLoCo H={optimizer.H}. Use an aligned interval "
-                "(or -1 to disable) so evaluation uses synchronized weights."
-            )
-
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
 scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
-
-# -----------------------------------------------------------------------------
-# Initialize the DataLoaders for train/val
-dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
-build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -543,6 +497,9 @@ elif args.target_param_data_ratio > 0:
     print0(f"Calculated number of iterations from target data:param ratio: {num_iterations:,}")
 else:
     raise ValueError("No training horizon specified")
+if args.use_diloco:
+    # H may have changed when restoring the optimizer from a checkpoint.
+    validate_diloco_intervals(args, optimizer.H, num_iterations)
 total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
 print0(f"Total number of training tokens: {total_tokens:,}")
 print0(f"Tokens : Scaling params ratio: {total_batch_size * num_iterations / num_scaling_params:.2f}") # e.g. Chinchilla was ~20
@@ -609,6 +566,12 @@ print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
 lambda_reg = args.lambda_reg
+
+# Initialize data only after validating the training schedule.
+dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
+x, y, dataloader_state_dict = next(train_loader)
 
 # Go!
 while True:
@@ -856,7 +819,7 @@ while True:
         # Check if next step will trigger outer sync
         if hasattr(optimizer, 'inner_step_count'):
             next_inner_count = optimizer.inner_step_count + 1
-            if next_inner_count % args.diloco_H == 0:
+            if next_inner_count % optimizer.H == 0:
                 # Next optimizer.step() will trigger outer sync - set flag for analysis
                 diloco_pre_sync_callback.should_analyze = True
                 diloco_pre_sync_callback.current_step = step + 1
