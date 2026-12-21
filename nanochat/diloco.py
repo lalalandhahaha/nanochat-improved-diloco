@@ -194,6 +194,7 @@ class DiLoCoWrapper:
         """
         return {
             'inner_optimizers': [opt.state_dict() for opt in self.inner_optimizers],
+            'inner_optimizer_types': [type(opt).__name__ for opt in self.inner_optimizers],
             'outer_optimizer': self.outer_optimizer.state_dict(),
             'params_offloaded': self.params_offloaded,
             'inner_step_count': self.inner_step_count,
@@ -226,10 +227,29 @@ class DiLoCoWrapper:
                 "saving, then supply the last synchronized inner step explicitly."
             )
 
-        for opt, opt_state in zip(self.inner_optimizers, state_dict['inner_optimizers']):
+        # Check the whole layout before changing any optimizer. SOAP and SPlus
+        # have identical parameter shapes but incompatible local statistics.
+        saved = state_dict['inner_optimizers']
+        if len(saved) != len(self.inner_optimizers):
+            raise ValueError(f"Inner optimizer count mismatch: checkpoint has {len(saved)}, "
+                             f"training uses {len(self.inner_optimizers)}. Check --matrix-optimizer.")
+        expected = [type(opt).__name__ for opt in self.inner_optimizers]
+        saved_types = state_dict.get('inner_optimizer_types')
+        if saved_types is not None and saved_types != expected:
+            raise ValueError(f"Inner optimizer type mismatch: checkpoint has {saved_types}, "
+                             f"training uses {expected}. Check --matrix-optimizer.")
+        for opt, opt_state in zip(self.inner_optimizers, saved, strict=True):
+            # Older checkpoints only identify optimizers through their parameter groups.
+            current_groups = opt.param_groups
+            saved_groups = opt_state['param_groups']
+            if [(g.get('kind'), len(g['params'])) for g in current_groups] != [
+                (g.get('kind'), len(g['params'])) for g in saved_groups
+            ]:
+                raise ValueError("Inner optimizer parameter groups differ from checkpoint. Check --matrix-optimizer.")
+        for opt, opt_state in zip(self.inner_optimizers, saved, strict=True):
             opt.load_state_dict(opt_state)
         self.outer_optimizer.load_state_dict(state_dict['outer_optimizer'])
-        self.params_offloaded = state_dict['params_offloaded']
+        self.params_offloaded = [p.cpu() for p in state_dict['params_offloaded']]
         self.inner_step_count = inner_step_count
         self.last_sync_step = last_sync_step
         self.H = H

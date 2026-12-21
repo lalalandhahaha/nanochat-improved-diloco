@@ -63,13 +63,21 @@ model, tokenizer, meta = load_model("base", device, phase="train", model_tag=arg
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
+# SFT uses Muon. Its learning rate and state are incompatible with SOAP/SPlus.
+pretrain_matrix_optimizer = pretrain_user_config.get("matrix_optimizer", "muon")
+if pretrain_matrix_optimizer != "muon":
+    if args.load_optimizer:
+        raise ValueError(f"Cannot warm-start Muon from {pretrain_matrix_optimizer}. Use --load-optimizer=0.")
+    if args.matrix_lr is None:
+        args.matrix_lr = 0.02
+        print0(f"Using Muon matrix_lr={args.matrix_lr} for SFT after {pretrain_matrix_optimizer} pretraining")
 for name, fallback, source in [
     ("max_seq_len",       model.config.sequence_len, meta),
     ("device_batch_size", 32,    meta),
     ("total_batch_size",  524288, meta),
     ("embedding_lr",      0.3,   pretrain_user_config),
     ("unembedding_lr",    0.004, pretrain_user_config),
-    ("matrix_lr",         0.02,  pretrain_user_config),
+    ("matrix_lr",         0.02,  pretrain_user_config if pretrain_matrix_optimizer == "muon" else {}),
 ]:
     arg_val = getattr(args, name)
     pretrain_val = source.get(name)

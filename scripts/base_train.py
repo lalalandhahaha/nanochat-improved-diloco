@@ -34,7 +34,7 @@ from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
 from scripts.base_eval import evaluate_core
-from nanochat.diloco import DiLoCoWrapper
+from nanochat.matrix_options import resolve_matrix_options
 from nanochat.weight_analysis import analyze_model_weights
 from nanochat.diloco_analysis import analyze_node_weight_differences
 print_banner()
@@ -44,6 +44,11 @@ print_banner()
 # CLI arguments
 parser = base_parser()
 args = parser.parse_args()
+try:
+    args.matrix_lr, args.precond_freq, args.precond_solver = resolve_matrix_options(
+        args.matrix_optimizer, args.use_diloco, args.matrix_lr, args.precond_freq, args.precond_solver, args.precond_max_dim)
+except ValueError as exc:
+    parser.error(str(exc))
 if args.window_pattern is None:
     args.window_pattern = "L" if args.architecture == "llama" else "SSSL"
 if args.head_dim <= 0 or args.head_dim % 2 or args.depth <= 0:
@@ -359,7 +364,7 @@ if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
+# Initialize the matrix optimizer and AdamW groups
 
 # DiLoCo pre-sync callback for analyzing node differences before synchronization
 diloco_diff_metrics = {}
@@ -437,24 +442,18 @@ def diloco_pre_sync_callback():
 diloco_pre_sync_callback.should_analyze = False
 diloco_pre_sync_callback.current_step = 0
 
-# optimizer = model.setup_optimizer(
-#     # AdamW hyperparameters
-#     unembedding_lr=args.unembedding_lr * batch_lr_scale,
-#     embedding_lr=args.embedding_lr * batch_lr_scale,
-#     scalar_lr=args.scalar_lr * batch_lr_scale,
-#     # Muon hyperparameters
-#     matrix_lr=args.matrix_lr * batch_lr_scale,
-#     weight_decay=weight_decay_scaled,
-# )
-
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
-    # Muon hyperparameters
+    # Transformer matrix hyperparameters
+    matrix_optimizer=args.matrix_optimizer,
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
+    precond_freq=args.precond_freq,
+    precond_solver=args.precond_solver,
+    precond_max_dim=args.precond_max_dim,
     # DiLoCo hyperparameters
     use_diloco=args.use_diloco,
     diloco_H=args.diloco_H,
@@ -530,7 +529,7 @@ def get_muon_momentum(it):
     else:
         return 0.97
 
-# Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
+# Weight decay scheduler for Transformer matrices (cosine decay to zero over the course of training)
 def get_weight_decay(it):
     return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
 
@@ -806,12 +805,13 @@ while True:
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
-    muon_weight_decay = get_weight_decay(step)
+    matrix_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
-            group["weight_decay"] = muon_weight_decay
+        if group["kind"] == args.matrix_optimizer:
+            group["weight_decay"] = matrix_weight_decay
 
     # DiLoCo: Set flag for node difference analysis before next outer sync
     # This needs to happen BEFORE optimizer.step() so the callback can analyze before all_reduce

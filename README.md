@@ -103,6 +103,28 @@ A few more notes:
 - If your GPU(s) have less than 80GB, you'll have to tune some of the hyperparameters or you will OOM / run out of VRAM. Look for `--device-batch-size` in the scripts and reduce it until things fit. E.g. from 32 (default) to 16, 8, 4, 2, or even 1. Less than that you'll have to know a bit more what you're doing and get more creative.
 - Most of the code is fairly vanilla PyTorch so it should run on anything that supports that - xpu, mps, or etc, but I haven't personally exercised all of these code paths so there might be sharp edges.
 
+## DiLoCo matrix optimizers
+
+Use `--matrix-optimizer` in `scripts.base_train` to select the optimizer for Transformer block matrices, including GPT value gates. Other parameter groups keep their AdamW settings. The default outer SGD optimizer with Nesterov momentum still synchronizes every `--diloco-H` local steps.
+
+| Matrix optimizer | Base `--matrix-lr` | `--precond-freq` | `--precond-solver` |
+| --- | ---: | ---: | --- |
+| `muon` (default) | 0.02 | — | — |
+| `soap` | 0.003 | 10 | `pogo` |
+| `splus` | 0.1 | 100 | `eigh` |
+
+```bash
+torchrun --standalone --nproc_per_node=4 -m scripts.base_train -- --depth=12 --use-diloco=1 --diloco-H=100 --matrix-optimizer=soap --model-tag=d12-soap --run=d12-soap
+torchrun --standalone --nproc_per_node=4 -m scripts.base_train -- --depth=12 --use-diloco=1 --diloco-H=100 --matrix-optimizer=splus --model-tag=d12-splus --run=d12-splus
+```
+
+For four-GPU D12 pretraining followed by one full SFT epoch, run `bash runs/d12_diloco_soap.sh` or `bash runs/d12_diloco_splus.sh`. Each script uses 8 sequences per GPU and 8 accumulation steps (524,288 tokens per step), trains for 21,400 base steps and loads its own final checkpoint for SFT. SFT defaults to offline W&B logging unless you set `WANDB_MODE`.
+
+- SOAP and SPlus require DiLoCo. Each rank keeps its own optimizer state. Parameter EMA is disabled so evaluation uses synchronized weights.
+- Base rates use the existing batch scaling and warmup/warmdown schedule. SPlus additionally scales updates by matrix dimensions. The matrix weight decay defaults to zero.
+- The first local step initializes the basis and counts toward H. Matrix updates start on step 2. Basis updates run every `--precond-freq` steps thereafter, independently of outer synchronization. Solvers are `pogo`, `eigh` and `subspace`. Dimensions above `--precond-max-dim` (default 4096) skip preconditioning to save memory.
+- Use a distinct `--model-tag` per experiment. Resume with the same optimizer and settings. SFT still uses Muon and defaults to its own matrix LR after SOAP or SPlus pretraining.
+
 ## Research
 
 If you are a researcher and wish to help improve nanochat, two scripts of interest are [runs/scaling_laws.sh](runs/scaling_laws.sh) and [runs/miniseries.sh](runs/miniseries.sh). See [Jan 7 miniseries v1](https://github.com/karpathy/nanochat/discussions/420) for related documentation. For quick experimentation (~5 min pretraining runs) my favorite scale is to train a 12-layer model (GPT-1 sized), e.g. like this:
@@ -248,3 +270,5 @@ If you find nanochat helpful in your research cite simply as:
 ## License
 
 MIT
+
+The vendored [torchalgos subset](nanochat/torchalgos/) includes its [MIT license](nanochat/torchalgos/LICENSE). The upstream [POGO implementation](nanochat/torchalgos/pogo.py) carries a separate GPL notice.

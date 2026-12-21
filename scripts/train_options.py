@@ -1,6 +1,8 @@
 """Command-line options shared by training scripts and the experiment launcher."""
 import argparse
 
+from nanochat.matrix_options import MATRIX_OPTIMIZER_DEFAULTS
+
 
 def validate_diloco_intervals(args, H, num_iterations):
     """Final evaluation follows the forced sync, even for a partial round."""
@@ -45,8 +47,12 @@ def base_parser():
     parser.add_argument("--total-batch-size", type=int, default=524288, help="total batch size in tokens. decent numbers are e.g. 524288. (-1 = auto-compute optimal)")
     parser.add_argument("--embedding-lr", type=float, default=0.2, help="learning rate for embedding parameters (Adam)")
     parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
-    parser.add_argument("--weight-decay", type=float, default=0.00, help="cautious weight decay for the Muon optimizer (for weights)")
-    parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+    parser.add_argument("--weight-decay", type=float, default=0.00, help="weight decay for Transformer matrices")
+    parser.add_argument("--matrix-optimizer", choices=tuple(MATRIX_OPTIMIZER_DEFAULTS), default="muon", help="SOAP and SPlus require --use-diloco=1")
+    parser.add_argument("--matrix-lr", type=float, default=None, help="base matrix LR before batch scaling (Muon 0.02, SOAP 0.003, SPlus 0.1)")
+    parser.add_argument("--precond-freq", type=int, default=None, help="local steps between basis updates (SOAP 10, SPlus 100)")
+    parser.add_argument("--precond-max-dim", type=int, default=4096, help="skip preconditioning dimensions larger than this size")
+    parser.add_argument("--precond-solver", choices=["pogo", "eigh", "subspace"], default=None, help="basis update solver (SOAP pogo, SPlus eigh)")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
     parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
     parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
@@ -63,7 +69,7 @@ def base_parser():
     # Output
     parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
     # DiLoCo distributed training
-    parser.add_argument("--use-diloco", type=int, default=1, help="0 no use DiLoCo, 1 use DiLoCo")
+    parser.add_argument("--use-diloco", type=int, choices=[0, 1], default=1, help="0 no use DiLoCo, 1 use DiLoCo")
     parser.add_argument("--diloco-H", type=int, default=100, help="number of inner optimization steps before outer synchronization")
     parser.add_argument("--diloco-aggregation", choices=("mean", "isoloco"), default="mean", help="outer aggregation for local training")
     parser.add_argument("--isoloco-orthogonalize-object", choices=("gradient", "update"), default="gradient",

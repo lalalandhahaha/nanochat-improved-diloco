@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
+from nanochat.matrix_options import resolve_matrix_options
 from nanochat.diloco import DiLoCoWrapper
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
@@ -471,9 +472,12 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5,
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=None, weight_decay=0.0, scalar_lr=0.5,
                         use_diloco=0, diloco_H=100, diloco_outer_lr=0.75, diloco_outer_momentum=0.9, diloco_pre_sync_callback=None,
-                        diloco_aggregation="mean", isoloco_orthogonalize_object="gradient"):
+                        diloco_aggregation="mean", isoloco_orthogonalize_object="gradient",
+                        matrix_optimizer="muon", precond_freq=None, precond_solver=None, precond_max_dim=4096):
+        matrix_lr, precond_freq, precond_solver = resolve_matrix_options(
+            matrix_optimizer, use_diloco, matrix_lr, precond_freq, precond_solver, precond_max_dim)
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
         
@@ -506,24 +510,38 @@ class GPT(nn.Module):
                 dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
                 dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
             ])
-        # Muon groups (matrix params, grouped by shape for stacking)
+        # Keep the original shape order for Muon stacking and limit projection temporaries.
+        matrix_groups = []
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
-            param_groups.append(
-                dict(kind='muon', params=group_params, lr=matrix_lr,momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
-            ))
+            group = dict(kind=matrix_optimizer, params=group_params, lr=matrix_lr, weight_decay=weight_decay)
+            if matrix_optimizer == "muon":
+                group.update(momentum=0.95, ns_steps=5, beta2=0.9)
+            matrix_groups.append(group)
 
-        # With DiLoCo, the inner optimizer must stay local (no gradient sync / no state
-        # sharding): DiLoCo synchronizes weights itself every H steps via the outer optimizer.
-        optimizer = MuonAdamW(param_groups, use_dist=(ddp and not use_diloco))
-        for group in optimizer.param_groups:
-            group["initial_lr"] = group["lr"]
+        print0(f"Matrix optimizer: {matrix_optimizer}, lr={matrix_lr:g}, weight_decay={weight_decay:g}")
+        if matrix_optimizer == "muon":
+            inner_optimizers = [MuonAdamW(param_groups + matrix_groups, use_dist=(ddp and not use_diloco))]
+        else:
+            from nanochat.torchalgos import SOAP, SPlus
+            optimizer_cls = {"soap": SOAP, "splus": SPlus}[matrix_optimizer]
+            print0(f"Preconditioning: solver={precond_solver}, freq={precond_freq}, max_dim={precond_max_dim}")
+            # Only the outer step synchronizes weights. Local parameter EMAs would
+            # give different evaluation models across ranks, even after a sync.
+            inner_optimizers = [
+                MuonAdamW(param_groups, use_dist=False),
+                optimizer_cls(matrix_groups, lr=matrix_lr, weight_decay=weight_decay, ema_rate=0.0,
+                              precond_freq=precond_freq, solver=precond_solver, max_dim=precond_max_dim),
+            ]
+        for opt in inner_optimizers:
+            for group in opt.param_groups:
+                group["initial_lr"] = group["lr"]
 
         if use_diloco:
             print0(f"DiLoCo enabled: H={diloco_H}, outer_lr={diloco_outer_lr}, outer_momentum={diloco_outer_momentum}, "
                    f"aggregation={diloco_aggregation}, orthogonalize_object={isoloco_orthogonalize_object}")
-            optimizer = DiLoCoWrapper(
-                inner_optimizers=[optimizer],
+            return DiLoCoWrapper(
+                inner_optimizers=inner_optimizers,
                 model=self,
                 outer_lr=diloco_outer_lr,
                 outer_momentum=diloco_outer_momentum,
@@ -532,7 +550,7 @@ class GPT(nn.Module):
                 aggregation=diloco_aggregation,
                 orthogonalize_object=isoloco_orthogonalize_object,
             )
-        return optimizer
+        return inner_optimizers[0]
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
         B, T = idx.size()
