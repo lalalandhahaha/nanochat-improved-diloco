@@ -9,6 +9,7 @@ torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
 """
 
 import argparse
+import os
 from functools import partial
 import torch
 import torch.distributed as dist
@@ -190,6 +191,7 @@ if __name__ == "__main__":
     parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
     parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
+    parser.add_argument('--run', default='dummy', help='W&B run name ("dummy" disables W&B logging)')
     args = parser.parse_args()
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
@@ -225,6 +227,8 @@ if __name__ == "__main__":
         results[task_name] = acc
         print0(f"{task_name} accuracy: {100 * acc:.2f}%")
 
+    metrics = {f"eval/{task_name}/accuracy": acc for task_name, acc in results.items()}
+
     # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
     # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
     all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
@@ -236,5 +240,17 @@ if __name__ == "__main__":
             centered_mean += centered_acc
         chatcore_metric = centered_mean / len(results)
         print0(f"ChatCORE metric: {chatcore_metric:.4f}")
+        metrics["eval/chatcore"] = chatcore_metric
 
     compute_cleanup()
+    if ddp_rank == 0 and args.run != "dummy":
+        import wandb
+
+        config = {**vars(args), "step": meta["step"]}
+        with wandb.init(
+            project=os.getenv("WANDB_PROJECT", "nanochat-sft"),
+            name=args.run,
+            config=config,
+            job_type="eval",
+        ) as run:
+            run.log(metrics)

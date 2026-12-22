@@ -130,6 +130,7 @@ def main():
     parser = argparse.ArgumentParser(description="Base model evaluation")
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
+    parser.add_argument('--output-dir', type=str, default=None, help='Directory for the CORE CSV (default: NANOCHAT_BASE_DIR/base_eval)')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
@@ -175,7 +176,7 @@ def main():
             "split_tokens": args.split_tokens,
         }
         wandb_run = wandb.init(
-            project="nanochat",
+            project=os.getenv("WANDB_PROJECT", "nanochat"),
             name=args.run,
             config=wandb_config,
             job_type="eval"
@@ -254,8 +255,8 @@ def main():
 
         # Write CSV output
         if ddp_rank == 0:
-            base_dir = get_base_dir()
-            output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
+            output_dir = args.output_dir or os.path.join(get_base_dir(), "base_eval")
+            output_csv_path = os.path.join(output_dir, f"{model_slug}.csv")
             os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
             with open(output_csv_path, 'w', encoding='utf-8', newline='') as f:
                 f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")

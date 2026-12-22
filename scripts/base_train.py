@@ -81,7 +81,8 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
 local_run = f"{args.model_tag}-base" if args.model_tag else args.run
-wandb_run = DummyWandb(project="nanochat-improved-diloco", name=local_run, save_local=master_process) if use_dummy_wandb else wandb.init(project="nanochat-improved-diloco", name=args.run, config=user_config)
+wandb_project = os.getenv("WANDB_PROJECT", "nanochat-improved-diloco")
+wandb_run = DummyWandb(project=wandb_project, name=local_run, save_local=master_process) if use_dummy_wandb else wandb.init(project=wandb_project, name=args.run, config=user_config)
 
 # Flash Attention status
 # 代码不负责开启 FA3，只是读取 flash_attention.py 中的状态，然后告诉你实际使用的是 FA3 还是 PyTorch fallback

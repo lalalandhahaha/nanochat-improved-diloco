@@ -94,7 +94,7 @@ user_config = vars(args).copy()
 user_config["model_step"] = meta.get("step", args.model_step)
 user_config["architecture"] = model.config.architecture
 local_run = f"{args.output_tag or args.model_tag or 'dummy'}-sft"
-wandb_run = DummyWandb(name=local_run, save_local=master_process) if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config)
+wandb_run = DummyWandb(name=local_run, save_local=master_process) if use_dummy_wandb else wandb.init(project=os.getenv("WANDB_PROJECT", "nanochat-sft"), name=args.run, config=user_config)
 orig_model = model
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
