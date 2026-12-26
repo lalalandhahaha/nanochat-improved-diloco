@@ -53,7 +53,6 @@ def plan_experiments(config, selected, smoke):
         configured_mode = config["chat_sft"].get("mode", "ddp")
         if configured_mode not in ("ddp", "diloco", "both"):
             raise ValueError("chat_sft.mode must be ddp, diloco or both")
-        sft_modes = ["ddp", "diloco"] if configured_mode == "both" else [configured_mode]
         sft = {key: value for key, value in config["chat_sft"].items()
                if key != "mode"}
         reserved = {"model-tag", "output-tag", "model-step", "run", "resume-from-step",
@@ -74,6 +73,11 @@ def plan_experiments(config, selected, smoke):
                         "device-batch-size": 1, "total-batch-size": 2048, "max-seq-len": 2048})
         sft.setdefault("device-batch-size", base["device-batch-size"])
         args = base_parser().parse_args(options(base))
+        if args.use_diloco:
+            sft_modes = ["ddp", "diloco"] if configured_mode == "both" else [configured_mode]
+        else:
+            sft_modes = ["ddp"]
+            base = {key: value for key, value in base.items() if not key.startswith("diloco-")}
         sft_args = sft_parser().parse_args(options(sft))
         if "diloco" in sft_modes:
             validate_sft_intervals(sft_args)

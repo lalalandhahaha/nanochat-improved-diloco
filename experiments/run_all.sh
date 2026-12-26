@@ -6,11 +6,25 @@ set -euo pipefail
 for directory in "$(dirname -- "${BASH_SOURCE[0]}")" "$PWD" "$PWD/experiments"; do
     if [[ -f "$directory/config.yaml" && -f "$directory/run.py" ]]; then
         cd -- "$directory/.."
-        if [[ ! -f .venv/bin/activate ]]; then
-            echo "Missing $PWD/.venv/bin/activate" >&2
-            exit 1
+        # Slurm non-interactive shells may lack the conda shell function.
+        if [[ ${CONDA_DEFAULT_ENV:-} != nano ]]; then
+            if ! declare -F conda >/dev/null; then
+                conda_bin="${CONDA_EXE:-$(type -P conda || true)}"
+                for candidate in "$conda_bin" "$HOME"/{miniconda3,anaconda3,miniforge3,mambaforge}/bin/conda; do
+                    if [[ -x "$candidate" ]]; then
+                        hook="$("$candidate" shell.bash hook)"
+                        eval "$hook"
+                        break
+                    fi
+                done
+            fi
+            if ! declare -F conda >/dev/null; then
+                echo "Conda unavailable. Set CONDA_EXE to the absolute path printed by 'conda info --base' followed by /bin/conda." >&2
+                exit 1
+            fi
+            conda activate nano
         fi
-        source .venv/bin/activate
+        echo "Conda: $CONDA_DEFAULT_ENV | Python: $(command -v python)"
         export PYTHONUNBUFFERED=1
         exec python -m experiments.run "$@"
     fi

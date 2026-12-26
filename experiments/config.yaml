@@ -20,6 +20,12 @@ experiments:
     matrix-optimizer: muon
     matrix-lr: 0.02
 
+  # 同步训练对照组。与上面的 Muon 使用相同学习率，只跑 DDP 微调。
+  - name: ddp
+    use-diloco: 0
+    matrix-optimizer: muon
+    matrix-lr: 0.02
+
 # 同一批实验复用这些 GPU。网页申请的卡数应与 gpus 一致。
 gpus: 4
 offline_tasks: true  # SFT 和聊天评估直接读已有的 task_data 缓存，缺数据时打印具体路径
@@ -62,7 +68,7 @@ base_train:
 
 # 所有实验微调时统一使用新的 Muon + AdamW。批量大小默认继承预训练。
 chat_sft:
-  # both 从同一基础模型分别跑两次。也可单独填 ddp 或 diloco。
+  # DiLoCo 预训练组可选 both、ddp 或 diloco。DDP 预训练组始终只跑 ddp。
   mode: both
   diloco-H: 100
   diloco-outer-lr: 0.75

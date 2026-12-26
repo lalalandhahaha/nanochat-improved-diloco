@@ -16,6 +16,25 @@ from nanochat.recovery import complete_steps
 from tasks.common import load_hub_dataset
 
 
+@pytest.mark.parametrize("smoke", [True, False])
+def test_ddp_baseline_only_uses_ddp_sft(tmp_path, smoke):
+    config = yaml.safe_load(run.CONFIG.read_text(encoding="utf-8"))
+    gpus, plans = run.plan_experiments(config, None, smoke)
+    rows, queue = run.build_queue(plans, tmp_path, gpus, smoke)
+    assert len(queue) == 22
+    assert len(rows) == 7
+    for mode in ("both", "diloco", "ddp"):
+        config["chat_sft"]["mode"] = mode
+        gpus, plans = run.plan_experiments(config, "ddp", smoke)
+        rows, queue = run.build_queue(plans, tmp_path, gpus, smoke)
+        assert [row["sft_mode"] for row in rows] == ["ddp"]
+        assert [stage[0] for stage in queue] == ["base_train", "base_eval", "chat_sft", "chat_eval"]
+        assert "--use-diloco=0" in queue[0][-1]
+        assert "--matrix-optimizer=muon" in queue[0][-1]
+        assert "--mode=ddp" in queue[2][-1]
+        assert not any(flag.startswith("--diloco-") for stage in queue for flag in stage[-1])
+
+
 def test_resume_second_branch_and_keep_other_rows(tmp_path, monkeypatch):
     config = yaml.safe_load(run.CONFIG.read_text(encoding="utf-8"))
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
@@ -63,7 +82,7 @@ def test_resume_second_branch_and_keep_other_rows(tmp_path, monkeypatch):
     calls.clear()
     submit()
     assert calls[:2] == ["chat_sft", "chat_eval"]
-    assert len(calls) == 14
+    assert len(calls) == 18
     assert not list(tmp_path.rglob("recovery/*.pt"))
     calls.clear()
     submit("soap")
@@ -71,7 +90,7 @@ def test_resume_second_branch_and_keep_other_rows(tmp_path, monkeypatch):
     for filename in ("results.csv", "progress.csv"):
         with (tmp_path / filename).open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
-        assert len(rows) == 6
+        assert len(rows) == 7
         assert all(row["chat_eval" if filename == "progress.csv" else "status"] == "completed" for row in rows)
     # If only the final evaluation is incomplete, both trained models are reusable.
     next(tmp_path.glob("*soap*/*-ddp-*/chat_eval.json")).write_text("{")
@@ -127,8 +146,8 @@ def test_partial_snapshot_and_offline_dataset(tmp_path, monkeypatch):
             load_hub_dataset("example/tiny", split="test")
 
 
-@pytest.mark.parametrize("optimizer", ["muon", "soap", "splus"])
-def test_cpu_training_resume(tmp_path, monkeypatch, optimizer):
+@pytest.mark.parametrize("optimizer,use_diloco", [("muon", 1), ("soap", 1), ("splus", 1), ("muon", 0)])
+def test_cpu_training_resume(tmp_path, monkeypatch, optimizer, use_diloco):
     """Run real training loops with tiny local batches, including a partial DiLoCo round."""
     from nanochat import optim, dataloader
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
@@ -192,9 +211,10 @@ def test_cpu_training_resume(tmp_path, monkeypatch, optimizer):
         train("scripts.base_train", [
             "--depth=2", "--aspect-ratio=16", "--head-dim=16", "--window-pattern=L",
             "--num-iterations=4", "--total-batch-size=32", "--max-seq-len=8",
-            "--diloco-H=2", "--use-diloco=1", "--core-metric-every=-1", "--sample-every=-1",
+            "--diloco-H=2", f"--use-diloco={use_diloco}", "--core-metric-every=-1", "--sample-every=-1",
             f"--matrix-optimizer={optimizer}", "--precond-freq=2", "--precond-max-dim=32",
         ])
-        for mode in ("ddp", "diloco"):
+        modes = ("ddp", "diloco") if use_diloco else ("ddp",)
+        for mode in modes:
             train("scripts.chat_sft", [f"--mode={mode}", "--diloco-H=3", "--chatcore-every=-1",
                                       f"--output-tag={mode}", "--model-step=4", "--matrix-lr=0.02"])
