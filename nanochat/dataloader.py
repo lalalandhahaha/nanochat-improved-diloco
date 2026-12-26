@@ -26,9 +26,8 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
-    Handles DDP sharding and approximate resume. Each yield is (text_batch, (pq_idx, rg_idx, epoch))
-    where text_batch is a list of document strings, indices track position for resumption,
-    and epoch counts how many times we've cycled through the dataset (starts at 1).
+    Tracks the next row within each worker's row group. Legacy checkpoints skip the partial group.
+    Each yield contains the text batch and (file index, row group, epoch, next row).
     """
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
 
@@ -40,6 +39,7 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
     resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
     resume_epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
+    offset = resume_state_dict.get("next_row") if resume_state_dict is not None else None
     first_pass = True
     pq_idx = resume_pq_idx
     epoch = resume_epoch
@@ -52,7 +52,8 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
             # Start from resume point if resuming on same file, otherwise from DDP rank
             if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
                 base_idx = resume_rg_idx // ddp_world_size
-                base_idx += 1  # advance by 1 so we don't repeat data after resuming
+                if offset is None:  # legacy state only identified the row group
+                    base_idx += 1
                 rg_idx = base_idx * ddp_world_size + ddp_rank
                 if rg_idx >= pf.num_row_groups:
                     pq_idx += 1
@@ -63,8 +64,10 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
             while rg_idx < pf.num_row_groups:
                 rg = pf.read_row_group(rg_idx)
                 batch = rg.column('text').to_pylist()
-                for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
+                for i in range(offset or 0, len(batch), tokenizer_batch_size):
+                    end = min(i + tokenizer_batch_size, len(batch))
+                    yield batch[i:end], (pq_idx, rg_idx, epoch, end)
+                offset = None
                 rg_idx += ddp_world_size
             pq_idx += 1
         first_pass = False
@@ -75,7 +78,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000
+    buffer_size=1000, packing_state=None
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -98,12 +101,17 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     row_capacity = T + 1
     batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
     bos_token = tokenizer.get_bos_token_id()
-    doc_buffer = []
-    pq_idx, rg_idx, epoch = 0, 0, 1
+    # The recovery snapshot owns a copy of this live buffer and the prefetched batch.
+    if packing_state is None:
+        packing_state = {}
+    doc_buffer = packing_state.setdefault("docs", [])
+    pq_idx, rg_idx, epoch, next_row = 0, 0, 1, 0
+    if resume_state_dict and "next_row" in resume_state_dict:
+        pq_idx, rg_idx, epoch, next_row = (resume_state_dict[key] for key in ("pq_idx", "rg_idx", "epoch", "next_row"))
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch
-        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        nonlocal pq_idx, rg_idx, epoch, next_row
+        doc_batch, (pq_idx, rg_idx, epoch, next_row) = next(batches)
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
@@ -155,6 +163,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         cpu_targets.copy_(row_buffer[:, 1:])
 
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+        packing_state["cursor"] = {**state_dict, "next_row": next_row}
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)

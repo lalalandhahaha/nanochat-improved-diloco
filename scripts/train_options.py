@@ -19,8 +19,24 @@ def validate_diloco_intervals(args, H, num_iterations):
             )
 
 
+def validate_sft_intervals(args):
+    """Only evaluate shared weights between DiLoCo rounds or after the final sync."""
+    if args.diloco_H < 1:
+        raise ValueError("SFT diloco-H must be positive")
+    for interval in (args.eval_every, args.chatcore_every):
+        intermediate = args.num_iterations <= 0 or interval < args.num_iterations
+        if intermediate and interval > 0 and interval % args.diloco_H:
+            raise ValueError("Intermediate SFT evaluation intervals must be multiples of --diloco-H")
+
+
+def add_recovery_options(parser):
+    parser.add_argument("--recovery-dir", help="Directory for rolling per-rank training snapshots")
+    parser.add_argument("--recovery-step", type=int, default=0, help="Restore this rolling snapshot")
+
+
 def base_parser():
     parser = argparse.ArgumentParser(description="Pretrain base model")
+    add_recovery_options(parser)
     # Logging
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
     # Runtime
@@ -84,6 +100,12 @@ def base_parser():
 
 def sft_parser():
     parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
+    add_recovery_options(parser)
+    parser.add_argument("--save-every", type=int, default=-1, help="Steps between rolling SFT snapshots")
+    parser.add_argument("--mode", choices=("ddp", "diloco"), default="ddp", help="SFT synchronization mode")
+    parser.add_argument("--diloco-H", type=int, default=100)
+    parser.add_argument("--diloco-outer-lr", type=float, default=0.75)
+    parser.add_argument("--diloco-outer-momentum", type=float, default=0.9)
     # Logging
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
     # Runtime

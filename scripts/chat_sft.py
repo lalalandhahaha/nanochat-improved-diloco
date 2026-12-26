@@ -11,7 +11,8 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft --device-batch-size
 
 import gc
 from dataclasses import asdict
-from scripts.train_options import sft_parser
+from scripts.train_options import sft_parser, validate_sft_intervals
+from nanochat.recovery import Recovery
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
@@ -35,6 +36,14 @@ from tasks.smoltalk import SmolTalk
 # CLI arguments
 parser = sft_parser()
 args = parser.parse_args()
+use_diloco = args.mode == "diloco"
+if use_diloco:
+    if args.load_optimizer or COMPUTE_DTYPE == torch.float16:
+        parser.error("DiLoCo SFT needs fresh optimizer state and bf16 or fp32")
+    try:
+        validate_sft_intervals(args)
+    except ValueError as error:
+        parser.error(str(error))
 # -----------------------------------------------------------------------------
 
 # Compute init
@@ -110,7 +119,13 @@ token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
-optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
+print0(f"SFT synchronization: {args.mode}")
+optimizer = model.setup_optimizer(
+    unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr,
+    matrix_lr=args.matrix_lr, weight_decay=0.0, use_diloco=use_diloco,
+    diloco_H=args.diloco_H, diloco_outer_lr=args.diloco_outer_lr,
+    diloco_outer_momentum=args.diloco_outer_momentum,
+)
 
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
 # Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
@@ -140,11 +155,12 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
-train_tasks = [
-    SmolTalk(split="train"), # 460K rows of general conversations
-    *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
-    *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
-]
+# Repeated epochs share the same immutable, deterministically shuffled tables.
+train_tasks = [SmolTalk(split="train")]
+if args.mmlu_epochs > 0:
+    train_tasks.extend([MMLU(subset="all", split="auxiliary_train")] * args.mmlu_epochs)
+if args.gsm8k_epochs > 0:
+    train_tasks.extend([GSM8K(subset="main", split="train")] * args.gsm8k_epochs)
 train_dataset = TaskMixture(train_tasks)
 print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
 val_dataset = TaskMixture([
@@ -158,7 +174,7 @@ val_dataset = TaskMixture([
 last_step = False # we will toggle this to True when we reach the end of the training dataset
 approx_progress = 0.0 # will go from 0 to 1 over the course of the epoch
 current_epoch = 1 # track epoch for logging
-def sft_data_generator_bos_bestfit(split, buffer_size=100):
+def sft_data_generator_bos_bestfit(split, buffer_size=100, packing=None):
     """
     BOS-aligned dataloader for SFT with bestfit-pad packing.
 
@@ -176,10 +192,11 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     bos_token = tokenizer.get_bos_token_id()
 
     # Conversation buffer: list of (token_ids, loss_mask) tuples
-    conv_buffer = []
-    cursor = ddp_rank  # Each rank processes different conversations (for fetching)
-    consumed = ddp_rank  # Track actual consumption separately from buffering
-    epoch = 1
+    packing = {} if packing is None else packing
+    conv_buffer = packing.setdefault("conversations", [])
+    cursor = packing.get("cursor", ddp_rank)
+    consumed = packing.get("consumed", ddp_rank)
+    epoch = packing.get("epoch", 1)
 
     def refill_buffer():
         nonlocal cursor, epoch
@@ -267,9 +284,10 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             if content_len < row_capacity:
                 targets[i, content_len-1:] = -1
 
+        packing.update(cursor=cursor, consumed=consumed, epoch=epoch)
         yield inputs, targets
 
-train_loader = sft_data_generator_bos_bestfit("train")
+recovery = Recovery(args, ddp_rank, ddp_world_size)
 build_val_loader = lambda: sft_data_generator_bos_bestfit("val")
 progress = 0 # will go from 0 to 1 over the course of the epoch
 
@@ -293,14 +311,28 @@ def get_muon_momentum(it):
 
 # -----------------------------------------------------------------------------
 # Training loop
-x, y = next(train_loader) # prefetch the very first batch of data
+packing = {}
 min_val_bpb = float("inf")
 val_bpb = None
 supervised_tokens = torch.zeros((), dtype=torch.int64, device=device)
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
-step = 0
+step = recovery.step
+if step:
+    x, y, packing, loop = recovery.restore(orig_model, optimizer, scaler, device)
+    val_bpb = loop["val_bpb"]
+    min_val_bpb = loop["min_val_bpb"]
+    supervised_tokens.fill_(loop["supervised_tokens"])
+    smooth_train_loss = loop["smooth_train_loss"]
+    total_training_time = loop["total_training_time"]
+    progress = loop["progress"]
+    approx_progress = loop["approx_progress"]
+    current_epoch = packing["epoch"]
+    print0(f"Resuming {args.mode} SFT at step {step}")
+train_loader = sft_data_generator_bos_bestfit("train", packing=packing)
+if not step:
+    x, y = next(train_loader)
 while True:
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
@@ -312,6 +344,15 @@ while True:
         last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
         last_step = bool(last_step_tensor.item())
+
+    if last_step and use_diloco:
+        # An epoch may finish partway through a local round.
+        optimizer.sync_if_pending()
+    if not last_step and recovery.due(step):
+        recovery.save(step, orig_model, optimizer, scaler, x, y, packing,
+                      val_bpb=val_bpb, min_val_bpb=min_val_bpb, supervised_tokens=supervised_tokens.item(),
+                      progress=progress, approx_progress=approx_progress, smooth_train_loss=smooth_train_loss,
+                      total_training_time=total_training_time)
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
@@ -365,7 +406,7 @@ while True:
         })
         model.train()
 
-    # save checkpoint at the end of the run (all ranks participate so each saves its optimizer shard)
+    # Managed runs only need the synchronized final model for evaluation.
     if last_step:
         if is_ddp_initialized():
             dist.all_reduce(supervised_tokens, op=dist.ReduceOp.SUM)
@@ -379,7 +420,7 @@ while True:
             checkpoint_dir,
             step,
             orig_model.state_dict(),
-            optimizer.state_dict(),
+            None if args.recovery_dir else optimizer.state_dict(),
             {
                 "step": step,
                 "supervised_tokens": token_count,

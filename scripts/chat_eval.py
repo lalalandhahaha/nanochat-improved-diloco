@@ -9,6 +9,7 @@ torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
 """
 
 import argparse
+import json
 import os
 from functools import partial
 import torch
@@ -192,6 +193,7 @@ if __name__ == "__main__":
     parser.add_argument('-x', '--max-problems', type=int, default=None, help='Max problems to evaluate')
     parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
     parser.add_argument('--run', default='dummy', help='W&B run name ("dummy" disables W&B logging)')
+    parser.add_argument('--metrics-file', help='Write final task scores and checkpoint step to this JSON file')
     args = parser.parse_args()
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
@@ -243,6 +245,15 @@ if __name__ == "__main__":
         metrics["eval/chatcore"] = chatcore_metric
 
     compute_cleanup()
+    if ddp_rank == 0 and args.metrics_file:
+        scores = {f"{task}_pct": 100 * acc for task, acc in results.items()}
+        if all_tasks_were_evaluated:
+            scores["ChatCORE"] = chatcore_metric
+        scores["sft_step"] = meta["step"]
+        scores["sft_val_bpb"] = meta.get("val_bpb")
+        with open(args.metrics_file, "w", encoding="utf-8") as output:
+            json.dump(scores, output, allow_nan=False)
+
     if ddp_rank == 0 and args.run != "dummy":
         import wandb
 

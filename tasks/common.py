@@ -8,6 +8,8 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 import os
 import json
 import random
+from functools import lru_cache
+from pathlib import Path
 import urllib.request
 from urllib.parse import quote
 
@@ -46,6 +48,46 @@ class HubDataset:
         return row
 
 
+def local_shards(repo_id, subset, split, folder):
+    """Use the nanochat cache first, then an existing Hugging Face snapshot."""
+    manifest = folder / "manifest.json"
+    if manifest.exists():
+        names = json.loads(manifest.read_text(encoding="utf-8"))
+        paths = [folder / name for name in names]
+        if paths and all(path.is_file() for path in paths):
+            return paths
+    elif folder.exists():
+        files = sorted(folder.glob("*.parquet"))
+        if files and not (folder / "manifest.json.lock").exists():
+            return files
+
+    home = Path(os.getenv("HF_HOME", "~/.cache/huggingface")).expanduser()
+    repo = Path(os.getenv("HF_HUB_CACHE", home / "hub")) / ("datasets--" + repo_id.replace("/", "--"))
+    ref = repo / "refs" / "main"
+    if ref.is_file():
+        snapshot = repo / "snapshots" / ref.read_text().strip()
+        candidates = snapshot.rglob("*.parquet")
+        files = sorted(path for path in candidates
+                       if (subset == "default" or subset in path.relative_to(snapshot).parts)
+                       and (path.stem == split or path.name.startswith(split + "-")))
+        # A Hub snapshot can contain only the shards requested by another job.
+        for path in files:
+            if not path.is_file():
+                return []
+            count = path.stem.partition("-of-")[2]
+            if count.isdigit() and int(count) != len(files):
+                return []
+        return files
+    return []
+
+
+@lru_cache(maxsize=16)
+def read_shards(paths):
+    if os.environ.get("RANK", "0") == "0":
+        print(f"Using {len(paths)} local shard(s): {paths[0]}")
+    return pa.concat_tables([pq.ParquetFile(path).read() for path in paths])
+
+
 def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
@@ -55,7 +97,13 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     base_dir = get_base_dir()
     slug = repo_id.replace("/", "--")
-    shards_dir = os.path.join(base_dir, "task_data", slug, subset, split)
+    root = Path(os.getenv("NANOCHAT_TASK_DATA", os.path.join(base_dir, "task_data"))).expanduser()
+    shards_dir = root / slug / subset / split
+    local = local_shards(repo_id, subset, split, shards_dir)
+    if local:
+        return HubDataset(read_shards(tuple(local)))
+    if os.getenv("NANOCHAT_OFFLINE_TASKS") == "1" or os.getenv("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
+        raise FileNotFoundError(f"Missing local {repo_id}/{subset}/{split}. Checked {shards_dir} and HF_HUB_CACHE.")
     # the manifest is written last, so its existence means the download completed
     manifest_path = os.path.join(shards_dir, "manifest.json")
     if not os.path.exists(manifest_path):
@@ -99,9 +147,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     with open(manifest_path, "r") as f:
         filenames = json.load(f)
     shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
-    tables = [pq.read_table(path) for path in shard_paths]
-    table = pa.concat_tables(tables)
-    return HubDataset(table)
+    return HubDataset(read_shards(tuple(Path(path) for path in shard_paths)))
 
 
 class Task:

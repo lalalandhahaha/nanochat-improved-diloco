@@ -131,6 +131,7 @@ def main():
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
     parser.add_argument('--output-dir', type=str, default=None, help='Directory for the CORE CSV (default: NANOCHAT_BASE_DIR/base_eval)')
+    parser.add_argument('--metrics-file', help='Write final BPB and CORE scores to this JSON file')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
     parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
@@ -294,6 +295,13 @@ def main():
 
         log_dict.update(eval_timings)
         log_dict["eval/total_seconds"] = sum(eval_timings.values())
+
+        if args.metrics_file:
+            scores = {f"{split}_bpb": value for split, value in bpb_results.items()}
+            if core_results:
+                scores["CORE"] = core_results["core_metric"]
+            with open(args.metrics_file, "w", encoding="utf-8") as output:
+                json.dump(scores, output, allow_nan=False)
 
         wandb_run.log(log_dict)
         print0(f"\nResults logged to W&B: {len(log_dict)} metrics")

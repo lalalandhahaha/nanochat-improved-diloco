@@ -18,6 +18,7 @@ import json
 import time
 import math
 from scripts.train_options import base_parser, validate_diloco_intervals
+from nanochat.recovery import Recovery
 from dataclasses import asdict
 from contextlib import contextmanager
 
@@ -568,10 +569,25 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 lambda_reg = args.lambda_reg
 
 # Initialize data only after validating the training schedule.
-dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+recovery = Recovery(args, ddp_rank, ddp_world_size)
+packing_state = {}
+dataloader_resume_state_dict = meta_data["dataloader_state_dict"] if resuming else None
+if recovery.step:
+    x, y, packing_state, loop = recovery.restore(orig_model, optimizer, scaler, device)
+    step = recovery.step
+    val_bpb = loop["val_bpb"]
+    min_val_bpb = loop["min_val_bpb"]
+    smooth_train_loss = loop["smooth_train_loss"]
+    total_training_time = loop["total_training_time"]
+    dataloader_resume_state_dict = dataloader_state_dict = packing_state["cursor"]
+    print0(f"Resuming base training at step {step}")
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device,
+    resume_state_dict=dataloader_resume_state_dict, packing_state=packing_state,
+)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
-x, y, dataloader_state_dict = next(train_loader)
+if not recovery.step:
+    x, y, dataloader_state_dict = next(train_loader)
 
 # Go!
 while True:
@@ -583,14 +599,16 @@ while True:
 
     ##############################################################################################################################
     
-    ## save checkpoint if it's the last step, or if it's a save step (every save_every steps, plus one extra step to catch the last step)
+    # Managed runs keep rolling snapshots separate from final inference checkpoints.
+    if not last_step and recovery.due(step):
+        recovery.save(step, orig_model, optimizer, scaler, x, y, packing_state,
+                      val_bpb=val_bpb, min_val_bpb=min_val_bpb, smooth_train_loss=smooth_train_loss,
+                      total_training_time=total_training_time)
     save_checkpoint_this_step = last_step or (
-            step > 0
-            and step != args.resume_from_step
-            and args.save_every > 0
-            and (step % args.save_every == 0 or step % args.save_every == 1)
-        )
-    if save_checkpoint_this_step and not args.use_diloco:
+        not args.recovery_dir and step > 0 and step != args.resume_from_step
+        and args.save_every > 0 and step % args.save_every in (0, 1)
+    )
+    if save_checkpoint_this_step and not args.use_diloco and not args.recovery_dir:
         save_rank_model(checkpoint_dir, step, orig_model.state_dict(), rank=ddp_rank)
 
     # Intermediate checkpoints preserve local training state without changing H.
@@ -606,7 +624,7 @@ while True:
             checkpoint_dir,
             step,
             orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
+            None if args.recovery_dir else optimizer.state_dict(),
             { # metadata saved as json
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
@@ -625,7 +643,7 @@ while True:
                 },
             },
             rank=ddp_rank,
-            rank_local=bool(args.use_diloco),
+            rank_local=bool(args.use_diloco and not args.recovery_dir),
         )
 
     
@@ -885,7 +903,7 @@ while True:
         wandb_run.log(log_data)
 
     # state update
-    first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
+    first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step) or step == recovery.step
     step += 1
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
