@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Slurm 网页选择此文件。默认按 config.yaml 顺序跑完所有实验。
-set -euo pipefail
+set -eo pipefail
+# Conda's compiler hooks read unset variables during both deactivation and activation.
+set +u
 
 # Slurm may execute a spool copy with the original script directory as PWD.
 for directory in "$(dirname -- "${BASH_SOURCE[0]}")" "$PWD" "$PWD/experiments"; do
@@ -8,7 +10,9 @@ for directory in "$(dirname -- "${BASH_SOURCE[0]}")" "$PWD" "$PWD/experiments"; 
         cd -- "$directory/.."
         # Slurm non-interactive shells may lack the conda shell function.
         if [[ ${CONDA_DEFAULT_ENV:-} != nano ]]; then
-            if ! declare -F conda >/dev/null; then
+            if [[ -r /opt/anaconda3/etc/profile.d/conda.sh ]]; then
+                source /opt/anaconda3/etc/profile.d/conda.sh
+            elif ! declare -F conda >/dev/null; then
                 conda_bin="${CONDA_EXE:-$(type -P conda || true)}"
                 for candidate in "$conda_bin" "$HOME"/{miniconda3,anaconda3,miniforge3,mambaforge}/bin/conda; do
                     if [[ -x "$candidate" ]]; then
@@ -24,6 +28,7 @@ for directory in "$(dirname -- "${BASH_SOURCE[0]}")" "$PWD" "$PWD/experiments"; 
             fi
             conda activate nano
         fi
+        set -u
         echo "Conda: $CONDA_DEFAULT_ENV | Python: $(command -v python)"
         export PYTHONUNBUFFERED=1
         exec python -m experiments.run "$@"
