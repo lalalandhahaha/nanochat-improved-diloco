@@ -104,10 +104,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         # Shuffle for consistent subsampling when using max_per_task
         shuffle_rng = random.Random(1337)
         shuffle_rng.shuffle(data)
-        if max_per_task > 0:
-            data = data[:max_per_task]
-
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
+        accuracy = evaluate_task(model, tokenizer, data, device, task_meta, max_per_task)
         results[label] = accuracy
         random_baseline = random_baselines[label]
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)

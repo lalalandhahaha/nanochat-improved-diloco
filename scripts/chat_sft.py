@@ -13,6 +13,7 @@ import gc
 from dataclasses import asdict
 from scripts.train_options import sft_parser, validate_sft_intervals
 from nanochat.recovery import Recovery
+from nanochat.training_metrics import TrainingMetrics
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
@@ -331,6 +332,8 @@ if step:
     current_epoch = packing["epoch"]
     print0(f"Resuming {args.mode} SFT at step {step}")
 train_loader = sft_data_generator_bos_bestfit("train", packing=packing)
+metrics = TrainingMetrics(recovery, device, args.total_batch_size,
+                          loop.get("metrics") if recovery.step else None) if recovery.directory else None
 if not step:
     x, y = next(train_loader)
 while True:
@@ -352,15 +355,17 @@ while True:
         recovery.save(step, orig_model, optimizer, scaler, x, y, packing,
                       val_bpb=val_bpb, min_val_bpb=min_val_bpb, supervised_tokens=supervised_tokens.item(),
                       progress=progress, approx_progress=approx_progress, smooth_train_loss=smooth_train_loss,
-                      total_training_time=total_training_time)
+                      total_training_time=total_training_time, metrics=metrics.state_dict())
 
     # once in a while: evaluate the val bpb (all ranks participate)
+    step_bpb = None
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
+        step_bpb = val_bpb
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
@@ -370,6 +375,9 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
+
+    if metrics:
+        metrics.publish(step, optimizer, last_step, step_bpb)
 
     # once in a while: estimate the ChatCORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -442,9 +450,12 @@ while True:
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
-        supervised_tokens.add_((y != -1).sum())
+        target_count = (y != -1).sum()
+        supervised_tokens.add_(target_count)
         loss = model(x, y)
         train_loss = loss.detach() # for logging
+        if metrics:
+            metrics.add(train_loss, target_count)
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()
@@ -479,6 +490,8 @@ while True:
     synchronize()
     t1 = time.time()
     dt = t1 - t0
+    if metrics:
+        metrics.finish_step(step + 1, optimizer, lrm, dt)
     # -------------------------------------------------------------------------
 
     # State

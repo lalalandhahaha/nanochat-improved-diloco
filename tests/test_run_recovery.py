@@ -2,6 +2,7 @@
 import csv
 import json
 import runpy
+import shlex
 import sys
 from unittest.mock import Mock, patch
 
@@ -14,6 +15,23 @@ import yaml
 from experiments import run
 from nanochat.recovery import complete_steps
 from tasks.common import load_hub_dataset
+
+
+@pytest.mark.parametrize("smoke", [True, False])
+def test_torchrun_forwards_run_name(tmp_path, capsys, smoke):
+    from torch.distributed.run import get_args_parser
+
+    config = yaml.safe_load(run.CONFIG.read_text(encoding="utf-8"))
+    gpus, plans = run.plan_experiments(config, None, smoke)
+    run.run_queue(tmp_path, plans, gpus, smoke, True)
+    parser = get_args_parser()
+    commands = [shlex.split(line) for line in capsys.readouterr().out.splitlines()
+                if "torch.distributed.run" in line]
+    assert len(commands) == 22
+    for command in commands:
+        args = parser.parse_args(command[3:])
+        assert args.module and args.training_script.startswith("scripts.")
+        assert args.training_script_args[0].startswith("--run=")
 
 
 @pytest.mark.parametrize("smoke", [True, False])
@@ -186,16 +204,29 @@ def test_cpu_training_resume(tmp_path, monkeypatch, optimizer, use_diloco):
             assert left == right
 
     def train(module, flags):
-        folder = tmp_path / (module + flags[0].split("=")[1])
+        folder = tmp_path / (module + flags[0].split("=")[1]) / "recovery"
+        def history():
+            with (folder.parent / "metrics.csv").open() as stream:
+                return list(csv.DictReader(stream))
         args = [module, "--device-type=cpu", "--model-tag=tiny", "--device-batch-size=2",
                 "--eval-every=-1", "--save-every=1", f"--recovery-dir={folder}", *flags]
         with patch.object(sys, "argv", args):
             full = runpy.run_module(module, run_name="__main__")
         assert list(complete_steps(folder, 1)) == [full["step"] - 1]
         assert len(list(folder.glob("*.pt"))) == 1
+        original = history()
+        assert [int(r["step"]) for r in original] == list(range(1, full["step"] + 1))
+        assert int(original[-1]["tokens"]) == 32 * full["step"]
+        if module == "scripts.chat_sft":
+            assert int(original[-1]["loss_tokens"]) == full["token_count"]
+        if hasattr(full["optimizer"], "last_sync_step"):
+            assert original[-1]["outer_sync"] == "1"
         with patch.object(sys, "argv", args + [f"--recovery-step={full['step'] - 1}"]):
             resumed = runpy.run_module(module, run_name="__main__")
         assert resumed["step"] == full["step"]
+        def without_time(rows):
+            return [{k: v for k, v in r.items() if k not in ("time_s", "wall_time_s")} for r in rows]
+        assert without_time(history()) == without_time(original)
         for key in ("x", "y", "orig_model", "optimizer"):
             left, right = full[key], resumed[key]
             if hasattr(left, "state_dict"):

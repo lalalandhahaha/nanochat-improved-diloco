@@ -269,7 +269,7 @@ def run_queue(batch_dir, plans, gpus, smoke, dry_run):
             flags.append(f"--metrics-file={metrics}")
         if dry_run:
             print(prefix)
-            print(shlex.join(launcher + ["-m", f"scripts.{stage}", f"--run={tag}-{stage}", *flags]))
+            print(shlex.join(launcher + ["-m", f"scripts.{stage}", "--", f"--run={tag}-{stage}", *flags]))
             continue
 
         folder.mkdir(parents=True, exist_ok=True)
@@ -331,7 +331,7 @@ def run_queue(batch_dir, plans, gpus, smoke, dry_run):
                     flags.append(f"--step={dependency['step']}")
             print(prefix, "running")
             update(stage, "running")
-            command = launcher + ["-m", f"scripts.{stage}", f"--run={tag}-{stage}", *flags]
+            command = launcher + ["-m", f"scripts.{stage}", "--", f"--run={tag}-{stage}", *flags]
 
             def report(step, percent):
                 if step % 10 == 0 or step < 3:

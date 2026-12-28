@@ -30,6 +30,22 @@ def has_attribute(node, name):
 
 
 class TestBaseTrainEvaluation(unittest.TestCase):
+    def test_core_smoke_scores_only_two_questions_with_ten_shots(self):
+        from nanochat import core_eval
+
+        meta = dict(num_fewshot=10, task_type="language_modeling", continuation_delimiter=" ")
+        tokenizer = Mock()
+        tokenizer.get_bos_token_id.return_value = 0
+        with patch.object(core_eval, "render_prompts_lm") as render, \
+             patch.object(core_eval, "batch_sequences_lm", return_value=([[0, 1]], [1], [2])), \
+             patch.object(core_eval, "forward_model", return_value=(None, torch.tensor([[1, 0]]))):
+            score = core_eval.evaluate_task(None, tokenizer, list(range(11)), "cpu", meta, 2)
+        self.assertEqual(score, 1.0)
+        self.assertEqual(render.call_count, 2)
+        for idx, call in enumerate(render.call_args_list):
+            self.assertEqual(call.args[0], idx)
+            self.assertEqual(set(call.args[2]), set(range(11)) - {idx})
+
     @classmethod
     def setUpClass(cls):
         path = Path(__file__).resolve().parents[1] / 'scripts' / 'base_train.py'

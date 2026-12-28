@@ -19,6 +19,7 @@ import time
 import math
 from scripts.train_options import base_parser, validate_diloco_intervals
 from nanochat.recovery import Recovery
+from nanochat.training_metrics import TrainingMetrics
 from dataclasses import asdict
 from contextlib import contextmanager
 
@@ -589,6 +590,8 @@ build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokeni
 if not recovery.step:
     x, y, dataloader_state_dict = next(train_loader)
 
+metrics = TrainingMetrics(recovery, device, total_batch_size,
+                          loop.get("metrics") if recovery.step else None) if recovery.directory else None
 # Go!
 while True:
 
@@ -603,7 +606,7 @@ while True:
     if not last_step and recovery.due(step):
         recovery.save(step, orig_model, optimizer, scaler, x, y, packing_state,
                       val_bpb=val_bpb, min_val_bpb=min_val_bpb, smooth_train_loss=smooth_train_loss,
-                      total_training_time=total_training_time)
+                      total_training_time=total_training_time, metrics=metrics.state_dict())
     save_checkpoint_this_step = last_step or (
         not args.recovery_dir and step > 0 and step != args.resume_from_step
         and args.save_every > 0 and step % args.save_every in (0, 1)
@@ -650,6 +653,7 @@ while True:
     ##############################################################################################
     
     # once in a while: evaluate the val bpb (all ranks participate)
+    step_bpb = None
     if args.eval_every > 0 and eval_model_synced and (last_step or step % args.eval_every == 0):
         val_eval_start = time.perf_counter()
         model.eval()
@@ -659,6 +663,7 @@ while True:
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         val_eval_time = time.perf_counter() - val_eval_start
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+        step_bpb = val_bpb
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         if master_process:
@@ -670,6 +675,9 @@ while True:
                 "eval/val_bpb_seconds": val_eval_time,
             })
         model.train()
+
+    if metrics:
+        metrics.publish(step, optimizer, last_step, step_bpb)
 
     # once in a while: estimate the CORE metric (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
@@ -794,6 +802,8 @@ while True:
     for micro_step in range(grad_accum_steps): 
         loss = model(x, y)
         train_loss = loss.detach() # for logging
+        if metrics:
+            metrics.add(train_loss, y.numel())
         
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
@@ -864,6 +874,8 @@ while True:
     synchronize()
     t1 = time.time()
     dt = t1 - t0
+    if metrics:
+        metrics.finish_step(step + 1, optimizer, lrm, dt)
     
     # -------------------------------------------------------------------------
 
