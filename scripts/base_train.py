@@ -20,6 +20,7 @@ import math
 from scripts.train_options import base_parser, validate_diloco_intervals
 from nanochat.recovery import Recovery
 from nanochat.training_metrics import TrainingMetrics
+from nanochat.cuda_memory import report_memory
 from dataclasses import asdict
 from contextlib import contextmanager
 
@@ -698,6 +699,9 @@ while True:
             "centered_results": results["centered_results"],
         })
         model.train()
+        report_memory(device, ddp_rank, step, after_eval="CORE")
+    elif step == 1 or step % 100 == 0 or last_step:
+        report_memory(device, ddp_rank, step)
 
     # once in a while: sample from the model (only on master process)
         # use the original uncompiled model because the inputs keep changing shape

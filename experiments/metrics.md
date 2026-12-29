@@ -1,5 +1,13 @@
 # 训练曲线
 
+## 显存日志
+
+在 `base_train.log` 和 `chat_sft.log` 中搜索 `CUDA memory`。每个 rank 在第 0、1 步、每 100 步和结束时记录本进程的 PyTorch 显存（MiB）。`allocated` 是张量占用，`reserved` 是分配器保留总量，`peak_allocated` 是进程启动以来的张量占用峰值。
+
+训练中的 CORE 或 ChatCORE 评估完成后，各进程回收无引用对象并释放空闲 CUDA 缓存。`before_allocated` 和 `before_reserved` 是清理前读数，`released` 是保留量的下降值，可能为零。普通采样和单独的 BPB 验证不触发清理。
+
+## CSV 字段
+
 通过 `experiments/run_all.sh` 启动的新训练会在每个 `base_train.log` 和 `chat_sft.log` 旁生成 `metrics.csv`。无需开启 W&B。默认配置全部完成后有 4 份预训练曲线和 7 份微调曲线。
 
 在项目根目录查找正式实验曲线：

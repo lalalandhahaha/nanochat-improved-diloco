@@ -93,6 +93,7 @@ class TestBaseTrainEvaluation(unittest.TestCase):
             'build_val_loader': Mock(return_value=[]),
             'disable_fp8': lambda _: nullcontext(), 'token_bytes': None, 'tokenizer': None,
             'device': torch.device('cpu'), 'ddp_world_size': 1,
+            'ddp_rank': int(not master), 'report_memory': Mock(),
             'time': time, 'print0': Mock(), 'wandb_run': SimpleNamespace(log=Mock()),
             'flops_so_far': 123, 'total_training_time': 5.0,
             'val_bpb': 9.0, 'min_val_bpb': 9.0, 'val_eval_time': 0.0,
@@ -175,6 +176,8 @@ class TestBaseTrainEvaluation(unittest.TestCase):
         outer.assert_not_called()
         scope['evaluate_bpb'].assert_called_once()
         scope['evaluate_core'].assert_called_once()
+        scope['report_memory'].assert_called_once_with(
+            scope['device'], scope['ddp_rank'], scope['step'], after_eval="CORE")
         torch.testing.assert_close(scope['model'].weight, before, rtol=0, atol=0)
         self.assertTrue(scope['model'].training)
 

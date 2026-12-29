@@ -14,6 +14,7 @@ from dataclasses import asdict
 from scripts.train_options import sft_parser, validate_sft_intervals
 from nanochat.recovery import Recovery
 from nanochat.training_metrics import TrainingMetrics
+from nanochat.cuda_memory import report_memory
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
@@ -412,7 +413,11 @@ while True:
             "chatcore_cat": chatcore_cat,
             **{f"chatcore/{task_name}": acc for task_name, acc in task_results.items()},
         })
+        del engine
         model.train()
+        report_memory(device, ddp_rank, step, after_eval="ChatCORE")
+    elif step == 1 or step % 100 == 0 or last_step:
+        report_memory(device, ddp_rank, step)
 
     # Managed runs only need the synchronized final model for evaluation.
     if last_step:
